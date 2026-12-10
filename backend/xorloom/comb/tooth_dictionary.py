@@ -1,6 +1,12 @@
 """数控齿号字典 — 预览页人类可读标签。"""
 from __future__ import annotations
 
+from xorloom.comb.tooth_gate import (
+    TOOTH_NUMBER_MAX,
+    TOOTH_NUMBER_MIN,
+    is_registered_tooth_no,
+)
+
 TOOTH_LABELS: dict[int, str] = {
     1: '齿位001-工序2',
     2: '齿位002-工序3',
@@ -517,8 +523,33 @@ TOOTH_LABELS: dict[int, str] = {
 }
 
 
+# 词典键域必须与齿号资格闸区间逐值同源 —— 任一面漂移都会在导入期立即暴露，
+# 杜绝“词典面 / 解析放行面 / 册内齿行面”三处边界各说各话的假绿。
+if set(TOOTH_LABELS) != set(range(TOOTH_NUMBER_MIN, TOOTH_NUMBER_MAX + 1)):
+    raise RuntimeError(
+        f"齿号词典键域与资格闸区间 [{TOOTH_NUMBER_MIN},{TOOTH_NUMBER_MAX}] 不同源: "
+        f"dict_size={len(TOOTH_LABELS)}"
+    )
+
+
+def resolve_tooth_label(tooth_no: int) -> str | None:
+    """在册齿返回人类可读标签；越界/未建档返回 None（不得伪造合法齿名）。"""
+    if not is_registered_tooth_no(tooth_no):
+        return None
+    return TOOTH_LABELS[tooth_no]
+
+
 def label_for_tooth(tooth_no: int) -> str:
-    return TOOTH_LABELS.get(tooth_no, f"未建档齿{tooth_no}")
+    """预览标签入口。
+
+    甲路径（LOOM-OOB-9）下越界齿在解析闸即被截停，不会走到这里；
+    保留全函数签名作为防御性兜底时，越界号返回显式“越界未建档”标记，
+    绝不冒充在册齿名。
+    """
+    label = resolve_tooth_label(tooth_no)
+    if label is not None:
+        return label
+    return f"越界未建档齿{tooth_no}"
 
 
 SPINDLE_PROFILES: dict[int, dict] = {

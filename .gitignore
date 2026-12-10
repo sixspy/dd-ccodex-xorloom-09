@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# pytest / cache
+.pytest_cache/
+
+# 本地 SQLite 数据
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# 班次运行产物
+loom_oob9_report.json

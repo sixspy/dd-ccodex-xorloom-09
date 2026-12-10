@@ -14,6 +14,11 @@ from xorloom.comb.constants import (
 )
 from xorloom.comb.width import WidthCursor, read_block_width_be, validate_block_width
 from xorloom.comb.xor_lane import diagnose_xor_lane, verify_record_parity
+from xorloom.comb.tooth_gate import (
+    TOOTH_NUMBER_MAX,
+    TOOTH_NUMBER_MIN,
+    tooth_oob_kind,
+)
 
 
 @dataclass(slots=True)
@@ -43,6 +48,8 @@ class ParseOutcome:
     scrap_reasons: list[str] = field(default_factory=list)
     trailing_garbage: bytes = b""
     messages: list[str] = field(default_factory=list)
+    #: 硬拒绝结构化记录（当前用于 tooth_oob），与 scrap_reasons 的原因码同源。
+    rejections: list[dict] = field(default_factory=list)
 
 
 def parse_comb_header(buf: bytes, endian: str = "big") -> tuple[CombHeader | None, str | None]:
@@ -97,19 +104,42 @@ def parse_comb_buffer(buf: bytes, endian: str = "big") -> ParseOutcome:
     cursor = WidthCursor(offset=HEADER_FIXED_WIDTH, block_width=header.block_width, total_bytes=len(buf))
     idx = 0
     seen_teeth: set[int] = set()
+    terminal_halt: str | None = None
     while cursor.can_read_record():
         start = cursor.offset
         chunk = buf[start : start + header.block_width]
         tooth = parse_tooth_record(chunk, header.block_width, idx, start)
         if tooth is None:
             out.scrap_reasons.append("invalid_tooth_magic")
+            terminal_halt = "invalid_tooth_magic"
+            break
+        # 齿号资格闸（主链路甲 · LOOM-OOB-9 / xorloom-09）：
+        # 越界齿号连解析资格都没有 —— 在接纳该齿之前截停：
+        # 不加入 out.teeth、不推进游标、不再解析其后任何记录。
+        oob_kind = tooth_oob_kind(tooth.tooth_no)
+        if oob_kind is not None:
+            out.scrap_reasons.append("tooth_oob")
+            out.rejections.append(
+                {
+                    "code": "tooth_oob",
+                    "kind": oob_kind,
+                    "tooth_no": tooth.tooth_no,
+                    "index": idx,
+                    "offset": start,
+                    "lower": TOOTH_NUMBER_MIN,
+                    "upper": TOOTH_NUMBER_MAX,
+                }
+            )
+            out.messages.append(
+                f"tooth_oob@{start}: tooth_no={tooth.tooth_no} outside dictionary "
+                f"[{TOOTH_NUMBER_MIN},{TOOTH_NUMBER_MAX}]; parse halted"
+            )
+            terminal_halt = "tooth_oob"
             break
         if not tooth.parity_ok:
             diag = diagnose_xor_lane(chunk)
             out.scrap_reasons.append("xor_mismatch")
             out.messages.append(f"xor_at_{diag.lane_index}")
-        if tooth.tooth_no > MAX_TOOTH_INDEX:
-            out.scrap_reasons.append("tooth_oob")
         if tooth.tooth_no in seen_teeth:
             out.scrap_reasons.append("tooth_overlap")
         seen_teeth.add(tooth.tooth_no)
@@ -118,11 +148,14 @@ def parse_comb_buffer(buf: bytes, endian: str = "big") -> ParseOutcome:
         out.teeth.append(tooth)
         cursor.advance_one_record()
         idx += 1
-    tail_start = cursor.offset
-    if tail_start < len(buf):
-        out.trailing_garbage = buf[tail_start:]
-        if out.trailing_garbage:
-            out.scrap_reasons.append("trailing_garbage")
+    # 仅在游标自然耗尽时识别尾随垃圾；因越界闸/坏魔数硬停时，停点位于定长
+    # 记录边界，被拒记录本身不得被误记为 trailing_garbage。
+    if terminal_halt is None:
+        tail_start = cursor.offset
+        if tail_start < len(buf):
+            out.trailing_garbage = buf[tail_start:]
+            if out.trailing_garbage:
+                out.scrap_reasons.append("trailing_garbage")
     out.ok = len(out.scrap_reasons) == 0 and len(out.teeth) > 0
     return out
 

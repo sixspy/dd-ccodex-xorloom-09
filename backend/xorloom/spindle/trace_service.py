@@ -6,8 +6,9 @@ import json
 from typing import Any
 
 from xorloom import db
-from xorloom.comb.parser import parse_comb_buffer
+from xorloom.comb.parser import ParseOutcome, parse_comb_buffer
 from xorloom.comb.tooth_dictionary import label_for_tooth, spindle_profile
+from xorloom.comb.tooth_gate import is_registered_tooth_no
 
 
 def hex_to_bytes(raw_hex: str) -> bytes:
@@ -30,14 +31,23 @@ def store_feed(label: str, raw: bytes) -> int:
         conn.close()
 
 
-def build_trace_from_feed(feed_id: int) -> dict[str, Any]:
+def build_trace_from_feed(feed_id: int, parsed: ParseOutcome | None = None) -> dict[str, Any]:
+    """为投喂构造切削迹并落库。
+
+    ``parsed`` 可由投喂服务传入同一次解析结果，保证废块归档与预览摘要同源；
+    缺省时按 feed 原始 hex 重新解析（保留独立调用路径）。
+    """
     conn = db.connect()
     try:
         row = conn.execute("SELECT raw_hex FROM comb_feeds WHERE id=?", (feed_id,)).fetchone()
         if not row:
             return {"ok": False, "error": "feed_missing"}
-        raw = hex_to_bytes(row["raw_hex"])
-        parsed = parse_comb_buffer(raw)
+        if parsed is None:
+            raw = hex_to_bytes(row["raw_hex"])
+            parsed = parse_comb_buffer(raw)
+        # 预览面再用同一齿号资格闸复核一次：任何越界齿都不得进入预览齿行，
+        # 与解析放行面、正式册齿行面共用 tooth_gate 同一边界。
+        admitted_teeth = [t for t in parsed.teeth if is_registered_tooth_no(t.tooth_no)]
         teeth = [
             {
                 "index": t.index,
@@ -49,7 +59,7 @@ def build_trace_from_feed(feed_id: int) -> dict[str, Any]:
                 "parity_ok": t.parity_ok,
                 "offset": t.offset,
             }
-            for t in parsed.teeth
+            for t in admitted_teeth
         ]
         summary = {
             "feed_id": feed_id,
@@ -63,21 +73,22 @@ def build_trace_from_feed(feed_id: int) -> dict[str, Any]:
             },
             "teeth": teeth,
             "scrap_reasons": parsed.scrap_reasons,
+            "rejections": parsed.rejections,
             "trailing_garbage_len": len(parsed.trailing_garbage),
             "parse_ok": parsed.ok,
         }
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO cut_traces(feed_id, tooth_count, spindle_id, summary_json, preview_ok) VALUES (?,?,?,?,?)",
             (
                 feed_id,
-                len(parsed.teeth),
+                len(teeth),
                 summary["header"]["spindle_id"] or 0,
                 json.dumps(summary, ensure_ascii=False),
                 1 if parsed.ok else 0,
             ),
         )
         conn.commit()
-        return {"ok": True, "summary": summary}
+        return {"ok": True, "trace_id": int(cur.lastrowid), "summary": summary}
     finally:
         conn.close()
 

@@ -22,9 +22,11 @@ def ensure_parent(path: Path) -> None:
 def connect() -> sqlite3.Connection:
     path = db_path()
     ensure_parent(path)
-    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # 双织机/双会话并发投喂时，写锁等待而非立即 "database is locked"。
+    conn.execute("PRAGMA busy_timeout = 8000")
     return conn
 
 
@@ -120,6 +122,10 @@ def init_schema(conn: sqlite3.Connection | None = None) -> None:
     c = conn or connect()
     try:
         c.executescript(SCHEMA_SQL)
+        # WAL + NORMAL：并发双会话解析/投喂的读写吞吐与锁竞争表现更稳；
+        # 对本黑匣（单容器 SQLite） durability 足够。
+        c.execute("PRAGMA journal_mode = WAL")
+        c.execute("PRAGMA synchronous = NORMAL")
         c.commit()
     finally:
         if own:

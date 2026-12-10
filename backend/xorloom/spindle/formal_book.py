@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from xorloom import db
+from xorloom.comb.tooth_gate import is_registered_tooth_no
 
 
 def list_formal_books(limit: int = 40) -> list[dict[str, Any]]:
@@ -20,13 +21,54 @@ def list_formal_books(limit: int = 40) -> list[dict[str, Any]]:
         conn.close()
 
 
+def _oob_tooth_numbers_in_summary(summary_json: str | None) -> list[int]:
+    """册内齿行面同源复核：迹摘要里任何齿号越界都不得晋升。
+
+    摘要缺失或不可解析时按 fail-closed 处理（返回哨兵值 -1 触发拒绝），
+    绝不能只凭 preview_ok 标志位把“没有合法齿名的切削”写进正式册。
+    """
+    if not summary_json:
+        return [-1]
+    try:
+        summary = json.loads(summary_json)
+    except (ValueError, TypeError):
+        return [-1]
+    bad: list[int] = []
+    for tooth in summary.get("teeth") or []:
+        try:
+            tooth_no = tooth.get("tooth_no")
+        except AttributeError:
+            return [-1]
+        if not is_registered_tooth_no(tooth_no):
+            try:
+                bad.append(int(tooth_no))
+            except (TypeError, ValueError):
+                bad.append(-1)
+    return bad
+
+
 def propose_book(trace_id: int, book_no: str, version: int) -> dict[str, Any]:
-    """晋升正式册入口 — 当前母仓仅落草稿行，不切正式。"""
+    """晋升正式册入口 — 当前母仓仅落草稿行，不切正式。
+
+    甲路径（LOOM-OOB-9）：越界齿号在解析闸即无资格；此处再以同一
+    tooth_gate 边界复核册内齿行，即使 preview_ok 被异常置绿也拒绝晋升。
+    """
     conn = db.connect()
     try:
-        trace = conn.execute("SELECT id, preview_ok FROM cut_traces WHERE id=?", (trace_id,)).fetchone()
+        trace = conn.execute(
+            "SELECT id, preview_ok, summary_json FROM cut_traces WHERE id=?", (trace_id,)
+        ).fetchone()
         if not trace:
             return {"ok": False, "error": "trace_missing"}
+        bad_numbers = _oob_tooth_numbers_in_summary(trace["summary_json"])
+        if bad_numbers:
+            return {
+                "ok": False,
+                "error": "tooth_oob_blocked",
+                "reason": "tooth_oob",
+                "tooth_numbers": bad_numbers,
+                "status": "rejected",
+            }
         if not trace["preview_ok"]:
             return {"ok": False, "error": "preview_not_green", "status": "pending"}
         cur = conn.execute(
